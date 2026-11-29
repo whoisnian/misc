@@ -120,6 +120,9 @@ func run(ctx context.Context) error {
 		return err
 	}
 	LOG.Infof(ctx, "adapter %s (%s)", bz.adapterPath, bz.addr)
+	if err := bz.checkRfkill(); err != nil {
+		return err
+	}
 	pairUntil := time.Now().Add(time.Duration(CFG.Pair) * time.Second)
 	canPair := func() bool { return CFG.Pair == 0 || (CFG.Pair > 0 && time.Now().Before(pairUntil)) }
 	if err := bz.registerAgent(canPair); err != nil {

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"sort"
 	"strings"
 	"syscall"
@@ -236,6 +237,22 @@ func (b *bluez) setAdapter(prop string, value any) error {
 		time.Sleep(250 * time.Millisecond)
 	}
 	return err
+}
+
+// checkRfkill fails with a hint when the adapter's rfkill switch blocks it, since BlueZ then only
+// reports a generic "Failed" for Powered.
+func (b *bluez) checkRfkill() error {
+	hci := b.adapterPath[strings.LastIndexByte(string(b.adapterPath), '/')+1:]
+	dirs, _ := filepath.Glob("/sys/class/bluetooth/" + string(hci) + "/rfkill*")
+	for _, dir := range dirs {
+		if v, _ := os.ReadFile(dir + "/hard"); strings.TrimSpace(string(v)) == "1" {
+			return fmt.Errorf("%s is hard-blocked by rfkill, check the hardware switch or BIOS", hci)
+		}
+		if v, _ := os.ReadFile(dir + "/soft"); strings.TrimSpace(string(v)) == "1" {
+			return fmt.Errorf("%s is soft-blocked by rfkill, unblock it first: sudo rfkill unblock bluetooth", hci)
+		}
+	}
+	return nil
 }
 
 // devicePropertyChanges delivers PropertiesChanged signals of org.bluez.Device1 objects.
