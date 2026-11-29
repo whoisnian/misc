@@ -1,0 +1,125 @@
+# atv-voice
+Use the microphone of a Google voice remote (Chromecast G9N9N and compatibles) for voice input with
+[fcitx5-vinput](https://github.com/xifan2333/fcitx5-vinput): hold the voice key to talk, or tap it once
+for hands-free and press it again to stop. The text is entered into the focused window by vinput.
+The other buttons are mapped to keys or commands.
+
+The remote pairs as an ordinary Bluetooth LE HID device, but its voice goes through the vendor
+*Android TV Voice over BLE* (ATVV) GATT service, which neither BlueZ nor PipeWire understands, so it never
+shows up as a microphone. This tool runs in the desktop session as a normal user (no root, nothing under
+`/etc` touched) and bridges the two.
+
+## how it works
+```
+ remote voice key ──▶ ATVV control  (ab5e0004, notify)   AUDIO_START / AUDIO_STOP
+                      ATVV audio    (ab5e0003, notify)   16 kHz IMA ADPCM, 128-byte packets
+                      ATVV commands (ab5e0002, write)    GET_CAPS / MIC_OPEN / MIC_CLOSE
+                             │  BlueZ GATT over the system D-Bus
+                             ▼
+                  ADPCM decode → DC blocker + gain
+                             │
+                             ▼
+     FIFO ──▶ pipewire-pulse module-pipe-source "atv_remote_mic" (16 kHz mono virtual microphone)
+                             │
+                             ▼
+     fcitx5-vinput: StartRecording / StopRecording over the session D-Bus → ASR → text committed
+```
+
+* For each utterance vinput's capture device is switched to the virtual microphone and restored afterwards
+  (`vinput device use`), so the keyboard trigger (`Alt_R`) keeps using the usual microphone.
+* `module-pipe-source` adapts to the slightly irregular packet timing, so PCM is written as it arrives with
+  no extra buffering or resampling.
+* The virtual microphone is loaded at start and unloaded at exit; a source or capture device setting left
+  behind by a run that did not exit cleanly is cleaned up on the next start.
+* Recognized text is logged; the vinput scene for post-processing can be picked with `-scene`.
+* The tool waits for the remote when it is not connected, and picks it up again after reconnects.
+
+## buttons
+On Linux the buttons arrive as consumer-control keys, but udev tags the remote's keyboard as a tablet pad
+(its collection declares an ABS axis plus the whole consumer usage range, BTN_* codes included), so KDE
+never delivers them to windows. Some of them (`KEY_SELECT`, `KEY_CAMERA_ACCESS_*`, `KEY_DATABASE`) are
+also above keycode 247 and invisible to xkb and shortcut settings anyway.
+
+So the tool grabs that evdev device (`EVIOCGRAB`, matched by the remote's Bluetooth address) and sends
+the mapped keys through a uinput keyboard named `<remote> Mapped Keys`. Nothing is installed: the grab
+and the virtual keyboard live as long as the process, and the remote is grabbed again after reconnects.
+This needs read access to `/dev/input/event*` (group `input`) and write access to `/dev/uinput`;
+`-nokeys` leaves the buttons alone.
+
+| button | evdev code (HID consumer usage) | default action |
+| --- | --- | --- |
+| `up` `down` `left` `right` | `KEY_UP` … (0x42–0x45) | same arrow key |
+| `ok` | `KEY_SELECT` (0x41) | `enter` |
+| `back` | `KEY_BACK` (0x224) | `esc` |
+| `home` | `KEY_HOMEPAGE` (0x223) | `exec:xdg-open https://www.google.com` |
+| `mute` | `KEY_MUTE` (0xe2) | `enter` |
+| `volumeup` `volumedown` | `KEY_VOLUMEUP` / `KEY_VOLUMEDOWN` (0xe9 / 0xea) | same volume key |
+| `youtube` | `KEY_CAMERA_ACCESS_DISABLE` (0x77) | `f5` (reload the page) |
+| `netflix` | `KEY_CAMERA_ACCESS_TOGGLE` (0x78) | `alt+f4` (close the window) |
+| `power` | `KEY_COFFEE` (0x19e) | `exec:loginctl lock-session` |
+| `input` | `KEY_DATABASE` (0x189) | `playpause` |
+
+`-keys` changes some of them, as comma-separated `<button>=<action>`, where the action is
+* a key name such as `enter`, `f5`, `playpause`, `pageup` (see `keyCodes` in `keys.go`) or an evdev code,
+* keys joined with `+`, pressed in order and released in reverse: `ctrl+w`, `alt+f4`,
+* `exec:<command> <args...>`, run on press, split at spaces without a shell,
+* `none` to ignore the button.
+
+Held keys are passed on as held, the compositor repeats them; a command runs once per press.
+
+## remote behaviour
+Measured on a compatible unit reporting HID version `0x011B` (`zhuhai_jieli` firmware, DIS
+`CR PVT/MP0.0.1`); [remote-buddy](https://github.com/zfdang/remote-buddy) documents the same batch
+(`docs/g9n9n-hardware-debugging.md`) and other G9N9N firmwares.
+
+| event | what the remote does | what the tool does |
+| --- | --- | --- |
+| voice key held | `AUDIO_START 04 03 02 <id>` at once, audio from +0.32–0.36 s | starts vinput with the first audio |
+| voice key released | audio stops at once, `AUDIO_STOP 00 02` only ~0.8–1.0 s later | ends after 200 ms without audio |
+| quick tap | no audio at all, `AUDIO_STOP` after ~1.3 s | no audio 450 ms after the press: sends `MIC_OPEN` |
+| after `MIC_OPEN` | audio from ~1.62 s after the tap | starts vinput with the first audio |
+| pressed while hands-free | new `AUDIO_START 04 03 02 <id>`, its `AUDIO_STOP` ~2 s later | sends `MIC_CLOSE`, ends |
+| `MIC_OPEN` stream at ~60 s | stops silently, `MIC_EXTEND` is ignored | ends after 500 ms without audio |
+
+* The hands-free delay is the firmware's: `MIC_OPEN` at the press yields no audio, at +0.45 s it is ~0.13 s
+  earlier than waiting for the tap's `AUDIO_STOP`, and `MIC_CLOSE` + `MIC_OPEN` is ~1 s later still.
+  vinput is only started once audio flows, so its recording indicator shows when to speak.
+* Likewise the first ~0.3 s after pressing to hold carry no audio.
+* vinput reports recording at once but reads the microphone 3–16 ms later; the audio that arrives while it
+  starts waits in the D-Bus signal queue and is written 30 ms after `StartRecording` returns.
+* A hands-free utterance is limited to ~60 s on this firmware.
+
+## example
+```sh
+# the remote is already paired and connected through the desktop's Bluetooth settings
+go run ./cmd/atv-voice
+
+# show every control notification and command
+go run ./cmd/atv-voice -d
+
+# several remotes paired, louder microphone
+go run ./cmd/atv-voice -device F4:AE:A1:20:8D:51 -gain 18
+
+# close the tab instead of the window, and ignore the power button
+go run ./cmd/atv-voice -keys 'netflix=ctrl+w,power=none'
+```
+
+To start it with the session, as a systemd user service:
+```sh
+go build -o ~/.local/bin/atv-voice ./cmd/atv-voice
+mkdir -p ~/.config/systemd/user
+cat > ~/.config/systemd/user/atv-voice.service <<'EOF'
+[Unit]
+Description=Voice remote microphone for fcitx5-vinput
+After=pipewire-pulse.service vinput-daemon.service
+
+[Service]
+ExecStart=%h/.local/bin/atv-voice
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+EOF
+systemctl --user daemon-reload && systemctl --user enable --now atv-voice.service
+```

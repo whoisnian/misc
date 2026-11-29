@@ -15,6 +15,7 @@ A collection of small Go utilities.
 * [**ch341-oled**](cmd/ch341-oled): Drive an SSD1306 or SH1106 OLED with a CH341 USB to I2C adapter.
 * [**bt-hid-relay**](cmd/bt-hid-relay): Share the local keyboard and mouse with another machine as a Bluetooth HID device.
 * [**reqdump**](cmd/reqdump): Echo and record HTTP requests as received, with TLS and HTTP/2 client fingerprints.
+* [**atv-voice**](cmd/atv-voice): Use a Google voice remote (Chromecast G9N9N) for fcitx5-vinput voice input and mapped buttons.
 
 ## build and run
 ```sh
