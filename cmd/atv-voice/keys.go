@@ -8,6 +8,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 )
 
 // remoteButtons maps button names to the evdev codes the kernel reports for them (G9N9N, HID report 2).
@@ -28,10 +30,16 @@ var remoteButtons = map[string]uint16{
 	"input":      426, // KEY_DATABASE, 0x189
 }
 
+// longPress is how long a button with a long-press action must be held, as in remote-buddy.
+const longPress = 550 * time.Millisecond
+
 // defaultKeymap applies before -keys, which only needs to list the buttons it changes.
-const defaultKeymap = "up=up,down=down,left=left,right=right,ok=enter,back=esc," +
-	"home=exec:xdg-open https://www.google.com,mute=enter,volumeup=volumeup,volumedown=volumedown," +
-	"youtube=f5,netflix=alt+f4,power=exec:loginctl lock-session,input=playpause"
+const defaultKeymap = "up=up,up.long=repeat,down=down,down.long=repeat," +
+	"left=left,left.long=repeat,right=right,right.long=repeat," +
+	"ok=enter,ok.long=ctrl+enter,back=esc," +
+	"home=exec:qdbus6 org.kde.kglobalaccel /component/kwin org.kde.kglobalaccel.Component.invokeShortcut Overview," +
+	"mute=enter,volumeup=volumeup,volumeup.long=repeat,volumedown=volumedown,volumedown.long=repeat," +
+	"youtube=f5,netflix=alt+f4,power=backspace,power.long=repeat,input=playpause"
 
 // keyCodes are the key names usable as targets, besides plain evdev codes.
 var keyCodes = map[string]uint16{
@@ -53,16 +61,27 @@ var keyCodes = map[string]uint16{
 	"homepage": 172, "refresh": 173,
 }
 
-// keyAction is what one remote button does: press a key combination, run a command, or nothing.
+// keyAction presses a key combination or runs a command.
 type keyAction struct {
 	keys []uint16 // modifiers first, pressed in order and released in reverse
 	cmd  []string
 	spec string
 }
 
-// parseKeymap applies "button=action,..." entries over m. An action is a key name or code, keys
-// joined with "+" (e.g. "alt+f4"), "exec:<command> <args...>" (split at spaces, no shell), or "none".
-func parseKeymap(m map[uint16]*keyAction, spec string) error {
+// buttonMap is what one remote button does, like the single click and long press columns of
+// remote-buddy: without a long-press action the tap fires as soon as the button goes down.
+type buttonMap struct {
+	tap    *keyAction // nil: nothing
+	long   *keyAction // nil: no long-press action
+	repeat bool       // long press keeps the tap keys down, so the compositor repeats them
+}
+
+type keymap map[uint16]*buttonMap
+
+// parseKeymap applies "<button>=<action>" and "<button>.long=<action>" entries over m. An action is
+// a key name or evdev code, keys joined with "+" (e.g. "alt+f4"), "exec:<command> <args...>" (split
+// at spaces, no shell) or "none"; a long press may also be "repeat".
+func parseKeymap(m keymap, spec string) error {
 	for _, entry := range strings.Split(spec, ",") {
 		entry = strings.TrimSpace(entry)
 		if entry == "" {
@@ -70,35 +89,66 @@ func parseKeymap(m map[uint16]*keyAction, spec string) error {
 		}
 		name, act, ok := strings.Cut(entry, "=")
 		name, act = strings.ToLower(strings.TrimSpace(name)), strings.TrimSpace(act)
+		name, long := strings.CutSuffix(name, ".long")
 		code, known := remoteButtons[name]
 		if !ok || !known {
-			return fmt.Errorf("bad key mapping %q: want <button>=<action>, buttons: %s", entry, buttonList())
+			return fmt.Errorf("bad key mapping %q: want <button>[.long]=<action>, buttons: %s", entry, buttonList())
 		}
-		a := &keyAction{spec: act}
-		switch {
-		case act == "none":
-			delete(m, code)
+		b := m[code]
+		if b == nil {
+			b = &buttonMap{}
+			m[code] = b
+		}
+		if long && act == "repeat" {
+			b.long, b.repeat = nil, true
 			continue
-		case strings.HasPrefix(act, "exec:"):
-			if a.cmd = strings.Fields(strings.TrimPrefix(act, "exec:")); len(a.cmd) == 0 {
-				return fmt.Errorf("bad key mapping %q: empty command", entry)
-			}
-		default:
-			for _, k := range strings.Split(strings.ToLower(act), "+") {
-				c, ok := keyCodes[k]
-				if !ok {
-					n, err := strconv.ParseUint(k, 10, 16)
-					if err != nil || n == 0 || n >= 0x300 {
-						return fmt.Errorf("bad key mapping %q: unknown key %q", entry, k)
-					}
-					c = uint16(n)
-				}
-				a.keys = append(a.keys, c)
-			}
 		}
-		m[code] = a
+		a, err := parseAction(act)
+		if err != nil {
+			return fmt.Errorf("bad key mapping %q: %w", entry, err)
+		}
+		if long {
+			b.long, b.repeat = a, false
+		} else {
+			b.tap = a
+		}
+	}
+	for name, code := range remoteButtons {
+		b := m[code]
+		switch {
+		case b == nil:
+		case b.repeat && (b.tap == nil || b.tap.keys == nil):
+			return fmt.Errorf("%s.long=repeat needs keys for %s, set %s.long=none", name, name, name)
+		case b.tap == nil && b.long == nil && !b.repeat:
+			delete(m, code)
+		}
 	}
 	return nil
+}
+
+func parseAction(act string) (*keyAction, error) {
+	a := &keyAction{spec: act}
+	switch {
+	case act == "none":
+		return nil, nil
+	case strings.HasPrefix(act, "exec:"):
+		if a.cmd = strings.Fields(strings.TrimPrefix(act, "exec:")); len(a.cmd) == 0 {
+			return nil, fmt.Errorf("empty command")
+		}
+		return a, nil
+	}
+	for _, k := range strings.Split(strings.ToLower(act), "+") {
+		c, ok := keyCodes[k]
+		if !ok {
+			n, err := strconv.ParseUint(k, 10, 16)
+			if err != nil || n == 0 || n >= 0x300 {
+				return nil, fmt.Errorf("unknown key %q", k)
+			}
+			c = uint16(n)
+		}
+		a.keys = append(a.keys, c)
+	}
+	return a, nil
 }
 
 func buttonList() string {
@@ -116,20 +166,40 @@ type keyEmitter interface {
 }
 
 // keyMapper turns remote button presses into actions. Kernel autorepeat (value 2) is dropped:
-// Wayland compositors repeat held keys themselves.
+// Wayland compositors repeat held keys themselves, with the desktop's repeat settings.
 type keyMapper struct {
-	m    map[uint16]*keyAction
-	out  keyEmitter
-	run  func(cmd []string)
-	held map[uint16]*keyAction // button → action whose keys are down
+	mu      sync.Mutex
+	m       keymap
+	out     keyEmitter
+	run     func(cmd []string)
+	after   func(d time.Duration, f func()) (cancel func())
+	held    map[uint16]*keyAction // button → tap keys kept down for repeat
+	pending map[uint16]*pendingPress
 }
 
-func newKeyMapper(m map[uint16]*keyAction, out keyEmitter) *keyMapper {
-	return &keyMapper{m: m, out: out, run: runDetached, held: map[uint16]*keyAction{}}
+// pendingPress is a press of a button with a long-press action, until it is released or long enough.
+type pendingPress struct {
+	cancel func()
+}
+
+func newKeyMapper(m keymap, out keyEmitter) *keyMapper {
+	return &keyMapper{
+		m:   m,
+		out: out,
+		run: runDetached,
+		after: func(d time.Duration, f func()) func() {
+			t := time.AfterFunc(d, f)
+			return func() { t.Stop() }
+		},
+		held:    map[uint16]*keyAction{},
+		pending: map[uint16]*pendingPress{},
+	}
 }
 
 func (k *keyMapper) event(code uint16, value int32) {
-	a, ok := k.m[code]
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	b, ok := k.m[code]
 	if !ok {
 		LOG.Debugf(bg, "unmapped key %d", code)
 		return
@@ -139,21 +209,60 @@ func (k *keyMapper) event(code uint16, value int32) {
 		if _, ok := k.held[code]; ok {
 			return
 		}
-		LOG.Debugf(bg, "key %d → %s", code, a.spec)
-		if a.cmd != nil {
-			k.run(a.cmd)
+		if _, ok := k.pending[code]; ok {
 			return
 		}
-		for _, c := range a.keys {
-			k.emit(c, true)
+		switch {
+		case b.repeat:
+			LOG.Debugf(bg, "key %d → %s, held", code, b.tap.spec)
+			for _, c := range b.tap.keys {
+				k.emit(c, true)
+			}
+			k.held[code] = b.tap
+		case b.long != nil:
+			p := &pendingPress{}
+			p.cancel = k.after(longPress, func() {
+				k.mu.Lock()
+				defer k.mu.Unlock()
+				if k.pending[code] != p {
+					return // released, or a newer press, while this timer was firing
+				}
+				delete(k.pending, code)
+				LOG.Debugf(bg, "key %d long press", code)
+				k.fire(b.long)
+			})
+			k.pending[code] = p
+		default:
+			LOG.Debugf(bg, "key %d", code)
+			k.fire(b.tap)
 		}
-		k.held[code] = a
 	case 0:
 		if a, ok := k.held[code]; ok {
 			k.release(a)
 			delete(k.held, code)
 		}
+		if p, ok := k.pending[code]; ok {
+			p.cancel()
+			delete(k.pending, code)
+			k.fire(b.tap)
+		}
 	}
+}
+
+// fire performs a whole action at once: a command, or its keys pressed and released.
+func (k *keyMapper) fire(a *keyAction) {
+	if a == nil {
+		return
+	}
+	LOG.Debugf(bg, "→ %s", a.spec)
+	if a.cmd != nil {
+		k.run(a.cmd)
+		return
+	}
+	for _, c := range a.keys {
+		k.emit(c, true)
+	}
+	k.release(a)
 }
 
 func (k *keyMapper) release(a *keyAction) {
@@ -162,11 +271,17 @@ func (k *keyMapper) release(a *keyAction) {
 	}
 }
 
-// releaseAll lifts every key still down, when the remote goes away mid-press.
+// releaseAll lifts every key still down and forgets undecided presses, when the remote goes away.
 func (k *keyMapper) releaseAll() {
+	k.mu.Lock()
+	defer k.mu.Unlock()
 	for code, a := range k.held {
 		k.release(a)
 		delete(k.held, code)
+	}
+	for code, p := range k.pending {
+		p.cancel()
+		delete(k.pending, code)
 	}
 }
 
@@ -177,10 +292,14 @@ func (k *keyMapper) emit(code uint16, down bool) {
 }
 
 // targetKeys lists every key the virtual keyboard may send.
-func targetKeys(m map[uint16]*keyAction) []uint16 {
+func targetKeys(m keymap) []uint16 {
 	var keys []uint16
-	for _, a := range m {
-		keys = append(keys, a.keys...)
+	for _, b := range m {
+		for _, a := range []*keyAction{b.tap, b.long} {
+			if a != nil {
+				keys = append(keys, a.keys...)
+			}
+		}
 	}
 	return keys
 }

@@ -46,26 +46,31 @@ and the virtual keyboard live as long as the process, and the remote is grabbed 
 This needs read access to `/dev/input/event*` (group `input`) and write access to `/dev/uinput`;
 `-nokeys` leaves the buttons alone.
 
-| button | evdev code (HID consumer usage) | default action |
-| --- | --- | --- |
-| `up` `down` `left` `right` | `KEY_UP` … (0x42–0x45) | same arrow key |
-| `ok` | `KEY_SELECT` (0x41) | `enter` |
-| `back` | `KEY_BACK` (0x224) | `esc` |
-| `home` | `KEY_HOMEPAGE` (0x223) | `exec:xdg-open https://www.google.com` |
-| `mute` | `KEY_MUTE` (0xe2) | `enter` |
-| `volumeup` `volumedown` | `KEY_VOLUMEUP` / `KEY_VOLUMEDOWN` (0xe9 / 0xea) | same volume key |
-| `youtube` | `KEY_CAMERA_ACCESS_DISABLE` (0x77) | `f5` (reload the page) |
-| `netflix` | `KEY_CAMERA_ACCESS_TOGGLE` (0x78) | `alt+f4` (close the window) |
-| `power` | `KEY_COFFEE` (0x19e) | `exec:loginctl lock-session` |
-| `input` | `KEY_DATABASE` (0x189) | `playpause` |
+Like remote-buddy, a button has a tap action and optionally a long-press action (held 0.55 s) or
+"repeat", which keeps the tap keys down while the button is held so the desktop repeats them with its own
+keyboard repeat settings. A button without a long-press action acts as soon as it goes down; only one
+with a long-press action waits for the release or the 0.55 s to decide.
 
-`-keys` changes some of them, as comma-separated `<button>=<action>`, where the action is
+| button | evdev code (HID consumer usage) | tap | long press |
+| --- | --- | --- | --- |
+| `up` `down` `left` `right` | `KEY_UP` … (0x42–0x45) | same arrow key | repeat |
+| `ok` | `KEY_SELECT` (0x41) | `enter` | `ctrl+enter` (send in chat apps) |
+| `back` | `KEY_BACK` (0x224) | `esc` | |
+| `home` | `KEY_HOMEPAGE` (0x223) | KWin `Overview` through kglobalaccel | |
+| `mute` | `KEY_MUTE` (0xe2) | `enter` | |
+| `volumeup` `volumedown` | `KEY_VOLUMEUP` / `KEY_VOLUMEDOWN` (0xe9 / 0xea) | same volume key | repeat |
+| `youtube` | `KEY_CAMERA_ACCESS_DISABLE` (0x77) | `f5` (reload the page) | |
+| `netflix` | `KEY_CAMERA_ACCESS_TOGGLE` (0x78) | `alt+f4` (close the window) | |
+| `power` | `KEY_COFFEE` (0x19e) | `backspace` | repeat |
+| `input` | `KEY_DATABASE` (0x189) | `playpause` | |
+
+`-keys` changes some of them, as comma-separated `<button>=<action>` and `<button>.long=<action>`,
+where the action is
 * a key name such as `enter`, `f5`, `playpause`, `pageup` (see `keyCodes` in `keys.go`) or an evdev code,
 * keys joined with `+`, pressed in order and released in reverse: `ctrl+w`, `alt+f4`,
-* `exec:<command> <args...>`, run on press, split at spaces without a shell,
-* `none` to ignore the button.
-
-Held keys are passed on as held, the compositor repeats them; a command runs once per press.
+* `exec:<command> <args...>`, run once, split at spaces without a shell,
+* `none` to do nothing,
+* for `.long` also `repeat`, which needs a tap action made of keys.
 
 ## remote behaviour
 Measured on a compatible unit reporting HID version `0x011B` (`zhuhai_jieli` firmware, DIS
@@ -100,8 +105,8 @@ go run ./cmd/atv-voice -d
 # several remotes paired, louder microphone
 go run ./cmd/atv-voice -device F4:AE:A1:20:8D:51 -gain 18
 
-# close the tab instead of the window, and ignore the power button
-go run ./cmd/atv-voice -keys 'netflix=ctrl+w,power=none'
+# close the tab instead of the window, ok sends with a plain enter, and the power button locks the screen
+go run ./cmd/atv-voice -keys 'netflix=ctrl+w,ok.long=none,power=exec:loginctl lock-session,power.long=none'
 ```
 
 To start it with the session, as a systemd user service:

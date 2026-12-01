@@ -81,7 +81,7 @@ func (l *live) audio(pcm []int16) { l.src.write(pcm) }
 
 // startKeys grabs the remote's buttons and maps them onto a virtual keyboard until stop is called.
 func startKeys(rem *remote) (stop func(), err error) {
-	m := map[uint16]*keyAction{}
+	m := keymap{}
 	if err := parseKeymap(m, defaultKeymap); err != nil {
 		panic(err)
 	}

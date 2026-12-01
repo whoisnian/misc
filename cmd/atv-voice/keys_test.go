@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/whoisnian/glb/logger"
 )
@@ -25,9 +26,9 @@ func (f *fakeKeyboard) key(code uint16, down bool) error {
 	return nil
 }
 
-func defaultMap(t *testing.T, override string) map[uint16]*keyAction {
+func defaultMap(t *testing.T, override string) keymap {
 	t.Helper()
-	m := map[uint16]*keyAction{}
+	m := keymap{}
 	if err := parseKeymap(m, defaultKeymap); err != nil {
 		t.Fatal(err)
 	}
@@ -37,31 +38,43 @@ func defaultMap(t *testing.T, override string) map[uint16]*keyAction {
 	return m
 }
 
+func describe(a *keyAction) string {
+	switch {
+	case a == nil:
+		return "-"
+	case a.cmd != nil:
+		return "exec " + strings.Join(a.cmd, " ")
+	}
+	return fmt.Sprint(a.keys)
+}
+
 func TestDefaultKeymap(t *testing.T) {
 	m := defaultMap(t, "")
 	for _, tc := range []struct {
-		button string
-		keys   []uint16
-		cmd    string
+		button, tap, long string
+		repeat            bool
 	}{
-		{"up", []uint16{103}, ""},
-		{"ok", []uint16{28}, ""},
-		{"back", []uint16{1}, ""},
-		{"mute", []uint16{28}, ""},
-		{"volumeup", []uint16{115}, ""},
-		{"youtube", []uint16{63}, ""},
-		{"netflix", []uint16{56, 62}, ""},
-		{"input", []uint16{164}, ""},
-		{"home", nil, "xdg-open https://www.google.com"},
-		{"power", nil, "loginctl lock-session"},
+		{"up", "[103]", "-", true},
+		{"right", "[106]", "-", true},
+		{"ok", "[28]", "[29 28]", false},
+		{"back", "[1]", "-", false},
+		{"home", "exec qdbus6 org.kde.kglobalaccel /component/kwin org.kde.kglobalaccel.Component.invokeShortcut Overview", "-", false},
+		{"mute", "[28]", "-", false},
+		{"volumeup", "[115]", "-", true},
+		{"volumedown", "[114]", "-", true},
+		{"youtube", "[63]", "-", false},
+		{"netflix", "[56 62]", "-", false},
+		{"power", "[14]", "-", true},
+		{"input", "[164]", "-", false},
 	} {
-		a := m[remoteButtons[tc.button]]
-		if a == nil {
+		b := m[remoteButtons[tc.button]]
+		if b == nil {
 			t.Errorf("%s: unmapped", tc.button)
 			continue
 		}
-		if !slices.Equal(a.keys, tc.keys) || strings.Join(a.cmd, " ") != tc.cmd {
-			t.Errorf("%s: keys %v cmd %q, want %v %q", tc.button, a.keys, a.cmd, tc.keys, tc.cmd)
+		if describe(b.tap) != tc.tap || describe(b.long) != tc.long || b.repeat != tc.repeat {
+			t.Errorf("%s: tap %s long %s repeat %v, want %s %s %v",
+				tc.button, describe(b.tap), describe(b.long), b.repeat, tc.tap, tc.long, tc.repeat)
 		}
 	}
 	if len(m) != len(remoteButtons) {
@@ -70,47 +83,111 @@ func TestDefaultKeymap(t *testing.T) {
 }
 
 func TestKeymapOverride(t *testing.T) {
-	m := defaultMap(t, " Netflix = ctrl+w , power=none,ok=353")
-	if a := m[remoteButtons["netflix"]]; !slices.Equal(a.keys, []uint16{29, 17}) {
-		t.Errorf("netflix = %v, want ctrl+w", a.keys)
+	m := defaultMap(t, " Netflix = ctrl+w , power=none,power.long=none, ok.long=none, back.long=f5, up.long=pageup")
+	if b := m[remoteButtons["netflix"]]; describe(b.tap) != "[29 17]" {
+		t.Errorf("netflix = %s, want ctrl+w", describe(b.tap))
 	}
 	if _, ok := m[remoteButtons["power"]]; ok {
 		t.Error("power still mapped after none")
 	}
-	if a := m[remoteButtons["ok"]]; !slices.Equal(a.keys, []uint16{353}) {
-		t.Errorf("ok = %v, want code 353", a.keys)
+	if b := m[remoteButtons["ok"]]; b.long != nil || describe(b.tap) != "[28]" {
+		t.Errorf("ok: tap %s long %s, want enter only", describe(b.tap), describe(b.long))
 	}
-	for _, bad := range []string{"ok", "star=enter", "ok=nokey", "ok=exec:", "ok=768", "ok=ctrl+"} {
-		if err := parseKeymap(map[uint16]*keyAction{}, bad); err == nil {
+	if b := m[remoteButtons["back"]]; describe(b.long) != "[63]" {
+		t.Errorf("back.long = %s", describe(b.long))
+	}
+	if b := m[remoteButtons["up"]]; b.repeat || describe(b.long) != "[104]" {
+		t.Errorf("up: long %s repeat %v, want pageup without repeat", describe(b.long), b.repeat)
+	}
+	// the README example
+	readme := defaultMap(t, "netflix=ctrl+w,ok.long=none,power=exec:loginctl lock-session,power.long=none")
+	if b := readme[remoteButtons["power"]]; b.repeat || describe(b.tap) != "exec loginctl lock-session" {
+		t.Errorf("README power: tap %s repeat %v", describe(b.tap), b.repeat)
+	}
+	for _, bad := range []string{"ok", "star=enter", "ok.short=enter", "ok=nokey", "ok=exec:", "ok=768",
+		"ok=ctrl+", "ok=repeat", "home.long=repeat", "power=exec:true"} {
+		if err := parseKeymap(defaultMap(t, ""), bad); err == nil {
 			t.Errorf("%q: no error", bad)
 		}
 	}
 }
 
+// manualTimers lets a test fire long-press timers by hand.
+type manualTimers struct{ fns []func() }
+
+func (m *manualTimers) after(d time.Duration, f func()) func() {
+	i := len(m.fns)
+	m.fns = append(m.fns, f)
+	return func() { m.fns[i] = nil }
+}
+
+func (m *manualTimers) fireLast() {
+	if f := m.fns[len(m.fns)-1]; f != nil {
+		f()
+	}
+}
+
 func TestKeyMapper(t *testing.T) {
 	kb := &fakeKeyboard{}
+	timers := &manualTimers{}
 	km := newKeyMapper(defaultMap(t, ""), kb)
+	km.after = timers.after
 	var ran []string
-	km.run = func(cmd []string) { ran = append(ran, strings.Join(cmd, " ")) }
-
-	netflix := remoteButtons["netflix"]
-	km.event(netflix, 1)
-	km.event(netflix, 2) // kernel autorepeat: the compositor repeats on its own
-	km.event(netflix, 0)
-	km.event(remoteButtons["power"], 1)
-	km.event(remoteButtons["power"], 0)
-	km.event(999, 1) // not a remote button
-	km.event(remoteButtons["up"], 1)
-	km.releaseAll() // the remote disconnected while up was held
-	km.event(remoteButtons["up"], 0)
-
-	want := []string{"56:true", "62:true", "62:false", "56:false", "103:true", "103:false"}
-	if !slices.Equal(kb.log, want) {
-		t.Errorf("keys = %v, want %v", kb.log, want)
+	km.run = func(cmd []string) { ran = append(ran, cmd[len(cmd)-1]) }
+	check := func(what string, want ...string) {
+		t.Helper()
+		if !slices.Equal(kb.log, want) {
+			t.Errorf("%s: keys = %v, want %v", what, kb.log, want)
+		}
+		kb.log = nil
 	}
-	if !slices.Equal(ran, []string{"loginctl lock-session"}) {
+	ok, up, netflix, home := remoteButtons["ok"], remoteButtons["up"], remoteButtons["netflix"], remoteButtons["home"]
+
+	km.event(ok, 1)
+	check("ok pressed: undecided")
+	km.event(ok, 0)
+	check("ok tapped", "28:true", "28:false")
+
+	km.event(ok, 1)
+	timers.fireLast()
+	check("ok held", "29:true", "28:true", "28:false", "29:false")
+	km.event(ok, 2)
+	km.event(ok, 0)
+	check("ok released after long press")
+
+	// a timer that fires after its press was released must not act
+	km.event(ok, 1)
+	fn := timers.fns[len(timers.fns)-1]
+	km.event(ok, 0)
+	check("ok tapped again", "28:true", "28:false")
+	fn()
+	check("stale timer")
+
+	km.event(up, 1)
+	km.event(up, 2) // kernel autorepeat: the compositor repeats on its own
+	check("up held", "103:true")
+	km.event(up, 0)
+	check("up released", "103:false")
+
+	km.event(netflix, 1)
+	check("netflix: fires on press", "56:true", "62:true", "62:false", "56:false")
+	km.event(netflix, 0)
+	check("netflix released")
+
+	km.event(home, 1)
+	km.event(home, 0)
+	km.event(999, 1) // not a remote button
+	if !slices.Equal(ran, []string{"Overview"}) {
 		t.Errorf("commands = %v", ran)
 	}
+
+	km.event(up, 1)
+	km.event(ok, 1)
+	km.releaseAll() // the remote disconnected mid-press
+	timers.fireLast()
+	km.event(up, 0)
+	km.event(ok, 0)
+	check("disconnect", "103:true", "103:false")
 }
 
 func TestHasBit(t *testing.T) {
