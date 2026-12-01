@@ -128,3 +128,20 @@ WantedBy=default.target
 EOF
 systemctl --user daemon-reload && systemctl --user enable --now atv-voice.service
 ```
+
+## prompt history
+```md
+已通过蓝牙连接谷歌的 G9N9N 遥控器，能否作为当前电脑的语音输入设备使用
+准备好了，开始录 5 秒音频测试输入
+能听清，能否结合现有的 fcitx5-vinput 进行输入
+~/Git/gh/remote-buddy/ 可适当作为参考，其中涉及部分 HID 版本 0x011B zhuhai_jieli 杰理兼容款遥控器的适配问题
+持续按下识别正常，轻点后再轻点结束，期间的前几个字会识别不到，后面几个字识别正常
+现在轻点依旧是立即弹出“正在录音”，且未听到提示音，如果能延迟显示“正在录音”的话就不需要提示音
+测试正常，其他遥控器按键能否进行映射
+只有语音键没按，其他的都按了一遍
+当前按键均未生效，例如文本编辑器中按上下左右并不能移动光标
+对系统侵入性最小的映射方案有哪些
+用方案 A 由 atv-voice 独占设备，方向键对应上下左右，确认键改成 Enter，返回键对应 Esc，主页键对应打开 https://www.google.com，静音键也是 Enter，音量键对应音量调整，
+YouTube 键对应网页刷新，Netflix 键对应关闭窗口，电源键对应锁屏，输入源对应媒体播放暂停
+参考截图中的按键映射方案，保留 静音/YouTube/Netflix 键当前映射
+```
